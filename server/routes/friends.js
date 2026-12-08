@@ -1,5 +1,6 @@
 const { Router } = require('express');
 const pool = require('../config/db');
+const { createNotification } = require('./notifications');
 
 const router = Router();
 
@@ -68,6 +69,13 @@ async function createOrReopenRequest(meId, targetId) {
             `UPDATE friendships SET requester_id = ?, addressee_id = ?, status = 'pending' WHERE id = ?`,
             [meId, targetId, row.id]
         );
+        createNotification({
+            recipientId: targetId,
+            senderId: meId,
+            type: 'friend_request',
+            message: 'sent you a friend request',
+            friendshipId: row.id,
+        }).catch((err) => console.error('Friend request notification error:', err.message));
         return { code: 201, body: { status: 'outgoing_pending', friendshipId: row.id } };
     }
 
@@ -75,6 +83,13 @@ async function createOrReopenRequest(meId, targetId) {
         `INSERT INTO friendships (requester_id, addressee_id, status) VALUES (?, ?, 'pending')`,
         [meId, targetId]
     );
+    createNotification({
+        recipientId: targetId,
+        senderId: meId,
+        type: 'friend_request',
+        message: 'sent you a friend request',
+        friendshipId: ins.insertId,
+    }).catch((err) => console.error('Friend request notification error:', err.message));
     return { code: 201, body: { status: 'outgoing_pending', friendshipId: ins.insertId } };
 }
 
@@ -212,7 +227,7 @@ router.post('/:friendshipId/accept', async (req, res) => {
         const id = Number(req.params.friendshipId);
 
         const [rows] = await pool.query(
-            `SELECT id, addressee_id, status FROM friendships WHERE id = ? LIMIT 1`,
+            `SELECT id, requester_id, addressee_id, status FROM friendships WHERE id = ? LIMIT 1`,
             [id]
         );
         if (!rows.length) return res.status(404).json({ message: 'Request not found.' });
@@ -220,7 +235,17 @@ router.post('/:friendshipId/accept', async (req, res) => {
             return res.status(403).json({ message: 'Only the recipient can accept this request.' });
         }
 
+        const prevStatus = rows[0].status;
         await pool.query(`UPDATE friendships SET status = 'accepted' WHERE id = ?`, [id]);
+        if (prevStatus !== 'accepted') {
+            createNotification({
+                recipientId: Number(rows[0].requester_id),
+                senderId: meId,
+                type: 'friend_accepted',
+                message: 'accepted your friend request',
+                friendshipId: id,
+            }).catch((err) => console.error('Friend accepted notification error:', err.message));
+        }
         res.json({ status: 'friends', friendshipId: id });
     } catch (err) {
         console.error('POST /api/friends/:friendshipId/accept error:', err);

@@ -1,6 +1,7 @@
 const router = require('express').Router();
 const pool = require('../config/db');
 const { requireVerified } = require('../middleware/auth');
+const { createNotification, notifyMentions } = require('./notifications');
 router.use(requireVerified);
 
 const ADJ = ['Quiet', 'Curious', 'Sleepy', 'Brave', 'Sunny', 'Midnight', 'Gentle', 'Wandering'];
@@ -39,35 +40,54 @@ const shape = (r, me) => ({
     : { name: r.full_name, username: r.username, avatarUrl: r.avatar_url || null },
 });
 
+const POST_SELECT = `
+  SELECT p.*, u.full_name, u.username, u.avatar_url, a.alias,
+    (SELECT COUNT(*) FROM reactions r WHERE r.post_id = p.id) likes,
+    (SELECT COUNT(*) FROM comments c WHERE c.post_id = p.id AND c.is_deleted = 0) comments,
+    EXISTS(SELECT 1 FROM reactions r WHERE r.post_id = p.id AND r.user_id = ?) liked
+  FROM posts p JOIN users u ON u.id = p.author_id
+  LEFT JOIN anonymous_aliases a ON a.post_id = p.id AND a.user_id = p.author_id
+`;
+
+async function hydratePosts(rows, userId) {
+  const pollIds = rows.filter((r) => r.type === 'poll').map((r) => r.id);
+  const optionsByPost = await getPollOptions(pollIds);
+  const userVotes = new Map();
+  if (pollIds.length) {
+    const [voteRows] = await pool.query(
+      'SELECT post_id, option_id FROM poll_votes WHERE user_id = ? AND post_id IN (?)',
+      [userId, pollIds]);
+    for (const v of voteRows) userVotes.set(v.post_id, v.option_id);
+  }
+  return rows.map((r) => {
+    const base = shape(r, userId);
+    if (r.type === 'poll') {
+      base.poll_options = optionsByPost.get(r.id) || [];
+      base.user_voted_option_id = userVotes.get(r.id) ?? null;
+    }
+    return base;
+  });
+}
+
 router.get('/', async (req, res, next) => {
   try {
     const before = Number(req.query.before) || 2147483647;
     const [rows] = await pool.query(
-      `SELECT p.*, u.full_name, u.username, u.avatar_url, a.alias,
-        (SELECT COUNT(*) FROM reactions r WHERE r.post_id = p.id) likes,
-        (SELECT COUNT(*) FROM comments c WHERE c.post_id = p.id AND c.is_deleted = 0) comments,
-        EXISTS(SELECT 1 FROM reactions r WHERE r.post_id = p.id AND r.user_id = ?) liked
-       FROM posts p JOIN users u ON u.id = p.author_id
-       LEFT JOIN anonymous_aliases a ON a.post_id = p.id AND a.user_id = p.author_id
-       WHERE p.is_deleted = 0 AND p.id < ? ORDER BY p.id DESC LIMIT 10`, [req.user.id, before]);
-    const pollIds = rows.filter((r) => r.type === 'poll').map((r) => r.id);
-    const optionsByPost = await getPollOptions(pollIds);
-    const userVotes = new Map();
-    if (pollIds.length) {
-      const [voteRows] = await pool.query(
-        'SELECT post_id, option_id FROM poll_votes WHERE user_id = ? AND post_id IN (?)',
-        [req.user.id, pollIds]);
-      for (const v of voteRows) userVotes.set(v.post_id, v.option_id);
-    }
-    const posts = rows.map((r) => {
-      const base = shape(r, req.user.id);
-      if (r.type === 'poll') {
-        base.poll_options = optionsByPost.get(r.id) || [];
-        base.user_voted_option_id = userVotes.get(r.id) ?? null;
-      }
-      return base;
-    });
+      `${POST_SELECT} WHERE p.is_deleted = 0 AND p.id < ? ORDER BY p.id DESC LIMIT 10`,
+      [req.user.id, before]);
+    const posts = await hydratePosts(rows, req.user.id);
     res.json({ posts, next: rows.length === 10 ? rows[9].id : null });
+  } catch (e) { next(e); }
+});
+
+router.get('/:id', async (req, res, next) => {
+  try {
+    const postId = Number(req.params.id);
+    if (!Number.isInteger(postId) || postId <= 0) return res.status(400).json({ error: 'Invalid post id.' });
+    const [rows] = await pool.query(`${POST_SELECT} WHERE p.id = ? AND p.is_deleted = 0 LIMIT 1`, [req.user.id, postId]);
+    if (!rows.length) return res.status(404).json({ error: 'Post not found.' });
+    const [post] = await hydratePosts(rows, req.user.id);
+    res.json({ post });
   } catch (e) { next(e); }
 });
 
@@ -100,6 +120,12 @@ router.post('/', async (req, res, next) => {
         await conn.query('INSERT INTO poll_options (post_id, option_text, position) VALUES ?', [values]);
       }
       await conn.commit();
+      notifyMentions({
+        content: content.trim(),
+        senderId: req.user.id,
+        postId: r.insertId,
+        isAnonymous: !!anonymous,
+      }).catch((err) => console.error('Post mention notification error:', err.message));
       res.status(201).json({ id: r.insertId });
     } catch (e) {
       await conn.rollback().catch(() => { });
@@ -150,8 +176,22 @@ router.post('/:id/vote', async (req, res, next) => {
 
 router.post('/:id/like', async (req, res, next) => {
   try {
-    const [ins] = await pool.query('INSERT IGNORE INTO reactions (user_id, post_id) VALUES (?,?)', [req.user.id, req.params.id]);
-    if (!ins.affectedRows) await pool.query('DELETE FROM reactions WHERE user_id = ? AND post_id = ?', [req.user.id, req.params.id]);
+    const postId = Number(req.params.id);
+    if (!Number.isInteger(postId) || postId <= 0) return res.status(400).json({ error: 'Invalid post id.' });
+    const [[post]] = await pool.query('SELECT author_id FROM posts WHERE id = ? AND is_deleted = 0', [postId]);
+    if (!post) return res.status(404).json({ error: 'Post not found.' });
+    const [ins] = await pool.query('INSERT IGNORE INTO reactions (user_id, post_id) VALUES (?,?)', [req.user.id, postId]);
+    if (!ins.affectedRows) {
+      await pool.query('DELETE FROM reactions WHERE user_id = ? AND post_id = ?', [req.user.id, postId]);
+    } else {
+      createNotification({
+        recipientId: post.author_id,
+        senderId: req.user.id,
+        type: 'like',
+        message: 'liked your post',
+        postId,
+      }).catch((err) => console.error('Like notification error:', err.message));
+    }
     res.json({ liked: !!ins.affectedRows });
   } catch (e) { next(e); }
 });
@@ -177,11 +217,32 @@ router.get('/:id/comments', async (req, res, next) => {
 
 router.post('/:id/comments', async (req, res, next) => {
   try {
+    const postId = Number(req.params.id);
+    if (!Number.isInteger(postId) || postId <= 0) return res.status(400).json({ error: 'Invalid post id.' });
     const content = (req.body.content || '').trim();
     if (!content || content.length > 1000) return res.status(400).json({ error: 'Write 1-1000 characters.' });
+    const [[post]] = await pool.query('SELECT author_id FROM posts WHERE id = ? AND is_deleted = 0', [postId]);
+    if (!post) return res.status(404).json({ error: 'Post not found.' });
     const anon = req.body.anonymous ? 1 : 0;
-    if (anon) await aliasFor(req.params.id, req.user.id);
-    await pool.query('INSERT INTO comments (post_id, author_id, content, is_anonymous) VALUES (?,?,?,?)', [req.params.id, req.user.id, content, anon]);
+    if (anon) await aliasFor(postId, req.user.id);
+    const [ins] = await pool.query('INSERT INTO comments (post_id, author_id, content, is_anonymous) VALUES (?,?,?,?)', [postId, req.user.id, content, anon]);
+    createNotification({
+      recipientId: post.author_id,
+      senderId: req.user.id,
+      type: 'comment',
+      message: 'commented on your post',
+      postId,
+      commentId: ins.insertId,
+      isAnonymous: !!anon,
+    }).catch((err) => console.error('Comment notification error:', err.message));
+    notifyMentions({
+      content,
+      senderId: req.user.id,
+      postId,
+      commentId: ins.insertId,
+      isAnonymous: !!anon,
+      excludeUserIds: [post.author_id],
+    }).catch((err) => console.error('Comment mention notification error:', err.message));
     res.status(201).json({ ok: true });
   } catch (e) { e.code === 'ER_NO_REFERENCED_ROW_2' ? res.status(404).json({ error: 'Post not found.' }) : next(e); }
 });
